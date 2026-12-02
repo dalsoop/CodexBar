@@ -1,4 +1,5 @@
 #include "DesktopController.h"
+#include "Platform.h"
 #include "ProviderIconProvider.h"
 
 #include <QApplication>
@@ -20,9 +21,9 @@
 #include <QQuickStyle>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
+#include <QThread>
 #include <cstdio>
 #include <memory>
-#include <unistd.h>
 
 static QByteArray request(const QString &socketPath, const QJsonObject &message) {
     QLocalSocket socket;
@@ -44,9 +45,10 @@ static QByteArray request(const QString &socketPath, const QJsonObject &message)
 }
 
 int main(int argc, char **argv) {
+    platform::attachConsole();
     // IPC clients do not load a GUI platform plugin or instantiate a second backend.
     auto application = std::make_unique<QCoreApplication>(argc, argv);
-    QCoreApplication::setApplicationName("codexbar-linux");
+    QCoreApplication::setApplicationName(platform::appName());
     QCoreApplication::setApplicationVersion(QStringLiteral(CODEXBAR_DESKTOP_VERSION));
     QCommandLineParser parser;
     parser.setApplicationDescription("CodexBar desktop for Linux · Qt windows and optional tray");
@@ -75,32 +77,28 @@ int main(int argc, char **argv) {
         }
         message["settings"] = document.object();
     }
-    QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-    if (runtime.isEmpty()) runtime = QDir::tempPath() + "/codexbar-" + QString::number(getuid());
-    runtime += "/codexbar-linux";
-    if (!QDir().mkpath(runtime) || QFileInfo(runtime).ownerId() != getuid() || QFileInfo(runtime).isSymLink()) {
+    QString socketPath, lockPath;
+    if (!platform::runtimePaths(socketPath, lockPath)) {
         std::fputs("Cannot create a private runtime directory\n", stderr); return 1;
     }
-    QFile::setPermissions(runtime, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-    const auto socketPath = runtime + "/desktop.sock";
     auto reply = request(socketPath, message);
     if (!reply.isEmpty()) {
         std::fwrite(reply.constData(), 1, reply.size(), stdout);
         return QJsonDocument::fromJson(reply).object().value("ok").toBool(true) ? 0 : 1;
     }
     if (clientOnly) { std::fputs("CodexBar desktop is not running\n", stderr); return 1; }
-    QLockFile lock(runtime + "/desktop.lock");
+    QLockFile lock(lockPath);
     if (!lock.tryLock(0)) {
         // Another launch may still be loading QML. Never remove its live socket.
         for (int attempt = 0; attempt < 10 && reply.isEmpty(); ++attempt) {
-            usleep(100000); reply = request(socketPath, message);
+            QThread::msleep(100); reply = request(socketPath, message);
         }
         if (reply.isEmpty()) { std::fputs("CodexBar is already starting; retry shortly\n", stderr); return 1; }
         return 0;
     }
     application.reset();
     QApplication app(argc, argv);
-    app.setApplicationName("codexbar-linux");
+    app.setApplicationName(platform::appName());
     app.setApplicationDisplayName("CodexBar");
     app.setDesktopFileName("com.steipete.CodexBar");
     app.setQuitOnLastWindowClosed(false);
@@ -184,6 +182,9 @@ int main(int argc, char **argv) {
         }
         painter.end(); tray.setIcon(QIcon(pixmap));
     };
+    QObject::connect(&controller, &DesktopController::notificationRequested, &tray, [&tray](const QString &title, const QString &message) {
+        tray.showMessage(title, message, QSystemTrayIcon::Information, 8000);
+    });
     QObject::connect(&controller, &DesktopController::changed, &tray, updateTray);
     QObject::connect(&controller, &DesktopController::settingsChanged, &tray, updateTray);
     updateTray();

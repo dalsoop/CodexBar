@@ -1,12 +1,10 @@
 #include "DesktopController.h"
+#include "Platform.h"
 
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCall>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -18,9 +16,7 @@
 #include <QStandardPaths>
 #include <QUuid>
 #include <algorithm>
-#include <csignal>
 #include <memory>
-#include <unistd.h>
 
 namespace {
 QJSValue module(QJSEngine &engine, const QString &path, const QString &exports) {
@@ -31,13 +27,7 @@ QJSValue module(QJSEngine &engine, const QString &path, const QString &exports) 
     if (result.isError()) qFatal("Unable to load bundled model");
     return result;
 }
-void stop(QProcess &process) {
-    if (process.state() == QProcess::NotRunning) return;
-    const auto pid = process.processId();
-    if (pid > 0) ::kill(-pid, SIGKILL);
-    process.kill();
-    process.waitForFinished(1000);
-}
+void stop(QProcess &process) { platform::stop(process); }
 }
 
 DesktopController::DesktopController(const QString &cliOverride, QObject *parent) : QObject(parent) {
@@ -86,6 +76,7 @@ bool DesktopController::validate(QVariantMap &values) {
     if (values.value("executable").toString().trimmed().isEmpty()) {
         m_configError = "Specify the CodexBar CLI executable."; return false;
     }
+    if (!platform::validate(values, m_configError)) return false;
     for (const auto &key : {"refreshSeconds", "accountIndex", "notifyThreshold", "barProviders"}) {
         bool ok = false;
         const int number = values.value(key).toInt(&ok);
@@ -125,7 +116,8 @@ void DesktopController::loadSettings(const QString &cliOverride) {
         {"quotaDisplay", "remaining"}, {"resetDisplay", "countdown"}, {"showPace", true},
         {"showBarDetail", false}, {"showScopedCaps", false}, {"barProviders", 2},
         {"warningColors", true}, {"trayStyle", "meters"}, {"followOmarchyTheme", false}};
-    m_configPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/codexbar/linux.json";
+    platform::addDefaults(m_settings);
+    m_configPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/codexbar/" + platform::configFileName();
     QFile file(m_configPath);
     QVariantMap candidate = m_settings;
     if (file.open(QIODevice::ReadOnly)) {
@@ -133,7 +125,7 @@ void DesktopController::loadSettings(const QString &cliOverride) {
         const auto document = QJsonDocument::fromJson(file.readAll(), &parse);
         if (parse.error != QJsonParseError::NoError || !document.isObject()) {
             m_configBlocked = true;
-            m_configError = "Invalid linux.json. Fix or remove it and restart CodexBar before saving.";
+            m_configError = "Invalid " + platform::configFileName() + ". Fix or remove it and restart CodexBar before saving.";
         } else {
             const auto loaded = document.object().toVariantMap();
             for (auto it = loaded.begin(); it != loaded.end(); ++it) if (candidate.contains(it.key())) candidate[it.key()] = it.value();
@@ -143,7 +135,7 @@ void DesktopController::loadSettings(const QString &cliOverride) {
     }
     if (file.exists() && !file.isOpen()) {
         m_configBlocked = true;
-        m_configError = "Cannot read linux.json. Check permissions and restart CodexBar.";
+        m_configError = "Cannot read " + platform::configFileName() + ". Check permissions and restart CodexBar.";
     }
     if (!cliOverride.isEmpty()) m_settings["executable"] = cliOverride;
 }
@@ -165,7 +157,7 @@ bool DesktopController::saveSettings(const QVariantMap &changes) {
         m_configError = "Cannot save application settings."; emit settingsChanged(); return false;
     }
     bool queryChanged = false;
-    for (const auto &key : {"provider", "providerOrder", "source", "executable", "accountIndex", "allAccounts", "showIdentity", "showStatus", "showCosts"})
+    for (const auto &key : {"provider", "providerOrder", "source", "executable", "wslDistro", "accountIndex", "allAccounts", "showIdentity", "showStatus", "showCosts"})
         queryChanged = queryChanged || next.value(key) != m_settings.value(key);
     m_settings = next; m_configError.clear();
     if (queryChanged) {
@@ -312,8 +304,7 @@ void DesktopController::probe(QProcess &process, const QStringList &command, boo
     connect(&process, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) finish(true);
     });
-    process.setChildProcessModifier([] { ::setsid(); });
-    process.start(command.first(), command.mid(1));
+    platform::startCli(process, command, m_settings);
     deadline->start(60000);
     emit changed();
 }
@@ -339,11 +330,8 @@ void DesktopController::updateNotifications(const QVariantList &entries) {
     if (!m_settings.value("notifications").toBool()) return;
     for (const auto &item : result.property("events").toVariant().toList()) {
         auto event = item.toMap();
-        auto message = QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications", "Notify");
-        message.setArguments({"CodexBar", uint(0), "codexbar", "CodexBar · " + event.value("provider").toString(),
-            event.value("message").toString(), QStringList(), QVariantMap(), 8000});
-        QDBusConnection::sessionBus().asyncCall(message);
+        const auto title = "CodexBar · " + event.value("provider").toString(), body = event.value("message").toString();
+        if (!platform::notify(title, body)) emit notificationRequested(title, body);
     }
 }
 
@@ -498,31 +486,14 @@ void DesktopController::loadProviders() {
         }
         if (!providers.isEmpty()) { m_providers = providers; emit settingsChanged(); }
     });
-    m_catalog.setChildProcessModifier([] { ::setsid(); });
-    m_catalog.start(m_settings.value("executable").toString(), {"config", "providers", "--format", "json"});
+    platform::startCli(m_catalog, {m_settings.value("executable").toString(), "config", "providers", "--format", "json"}, m_settings);
     deadline->start(10000);
 }
 
-bool DesktopController::launchAtLogin() const {
-    QFile file(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) +
-        "/autostart/com.steipete.CodexBar.desktop");
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    return !QString::fromUtf8(file.readAll()).contains(QRegularExpression("(^|\n)Hidden\\s*=\\s*true(\n|$)"));
-}
+bool DesktopController::launchAtLogin() const { return platform::launchAtLogin(); }
 
 bool DesktopController::setLaunchAtLogin(bool enabled) {
-    const auto path = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) +
-        "/autostart/com.steipete.CodexBar.desktop";
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QString executable = QCoreApplication::applicationFilePath();
-    if (executable.contains('\n') || executable.contains('\r')) return false;
-    executable.replace("%", "%%");
-    for (const auto &character : {QString("\\"), QString("\""), QString("`"), QString("$")})
-        executable.replace(character, "\\" + character);
-    const auto content = QString("[Desktop Entry]\nType=Application\nName=CodexBar\nExec=\"%1\" --background\nIcon=codexbar\nTerminal=false\nHidden=%2\n")
-        .arg(executable, enabled ? "false" : "true").toUtf8();
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit()) {
+    if (!platform::setLaunchAtLogin(enabled)) {
         m_configError = "Cannot update login startup."; emit settingsChanged(); return false;
     }
     m_configError.clear(); emit settingsChanged(); return true;
@@ -530,18 +501,7 @@ bool DesktopController::setLaunchAtLogin(bool enabled) {
 
 bool DesktopController::accountAction(const QString &provider, const QString &action) {
     if (!QStringList{"codex", "claude"}.contains(provider) || !QStringList{"login", "logout"}.contains(action)) return false;
-    const auto terminal = QStandardPaths::findExecutable("xdg-terminal-exec");
-    const auto cli = QStandardPaths::findExecutable(provider);
-    if (terminal.isEmpty() || cli.isEmpty()) {
-        m_configError = "Install xdg-terminal-exec and the provider CLI to manage sign-in.";
-        emit settingsChanged(); return false;
-    }
-    QStringList arguments{"--hold", "--", cli};
-    if (provider == "claude") arguments.append("auth");
-    arguments.append(action);
-    if (!QProcess::startDetached(terminal, arguments)) {
-        m_configError = "Could not open the sign-in terminal."; emit settingsChanged(); return false;
-    }
+    if (!platform::openSignIn(provider, action, m_settings, m_configError)) { emit settingsChanged(); return false; }
     m_configError.clear(); emit settingsChanged(); return true;
 }
 
@@ -571,8 +531,7 @@ void DesktopController::runCli(QProcess &process, const QStringList &command, in
     connect(&process, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) finish(-1, true);
     });
-    process.setChildProcessModifier([] { ::setsid(); });
-    process.start(command.first(), command.mid(1));
+    platform::startCli(process, command, m_settings);
     deadline->start(timeoutMs);
 }
 

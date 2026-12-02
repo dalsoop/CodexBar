@@ -64,6 +64,8 @@ signals:
     void changed();
     void settingsChanged();
     void windowRequested(const QString &page);
+    // Emitted only where the platform has no notification service of its own (Windows: the tray shows it).
+    void notificationRequested(const QString &title, const QString &message);
 
 private:
     QJSEngine m_engine;

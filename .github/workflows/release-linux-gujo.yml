@@ -1,8 +1,9 @@
 name: Release gujo Linux assets
 run-name: Release gujo Linux assets ${{ github.ref_name }}
 
-# Adds the glibc Linux CLI and the Qt desktop archives to an existing fork
-# prerelease `gujo-v<version>-<build>`. Pushing `gujo-linux-v<version>-<build>`
+# Adds the glibc Linux CLI and the Qt desktop archives, and the Windows desktop
+# zip (which runs the Linux CLI inside WSL), to an existing fork prerelease
+# `gujo-v<version>-<build>`. Pushing `gujo-linux-v<version>-<build>`
 # starts it; the assets are built from the commit the Mac release tag points
 # at, not from the commit the Linux tag points at. Release assets are never
 # replaced: an existing asset with the same checksum is skipped, a different
@@ -325,8 +326,17 @@ jobs:
       ref: ${{ needs.validate.outputs.sha }}
       version: ${{ needs.validate.outputs.version }}
 
+  windows-desktop:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-windows-desktop.yml
+    with:
+      ref: ${{ needs.validate.outputs.sha }}
+      version: ${{ needs.validate.outputs.version }}
+
   upload:
-    needs: [validate, cli, desktop]
+    needs: [validate, cli, desktop, windows-desktop]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -352,8 +362,9 @@ jobs:
               EXPECTED+=("$product-v$VERSION-linux-$arch.tar.gz" "$product-v$VERSION-linux-$arch.tar.gz.sha256")
             done
           done
+          EXPECTED+=("CodexBarDesktop-v$VERSION-windows-x86_64.zip" "CodexBarDesktop-v$VERSION-windows-x86_64.zip.sha256")
           diff <(printf '%s\n' "${EXPECTED[@]}" | sort) <(find . -mindepth 1 -printf '%P\n' | sort)
-          for asset in *.tar.gz; do
+          for asset in *.tar.gz *.zip; do
             sha256sum -c "$asset.sha256"
           done
 
