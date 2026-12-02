@@ -125,7 +125,12 @@ inline bool runtimePaths(QString &socket, QString &lock) {
 // A GUI-subsystem binary has no console: attach to the caller's so that --version and client commands print.
 inline void attachConsole() {
     const bool noOutput = !GetStdHandle(STD_OUTPUT_HANDLE), noError = !GetStdHandle(STD_ERROR_HANDLE);
-    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    const bool attached = AttachConsole(ATTACH_PARENT_PROCESS);
+    // Started from a terminal or with redirected output: print --help/--version and parser errors there. Without
+    // this, Qt shows them in a message box for a GUI-subsystem executable, which blocks a terminal or script call
+    // until someone clicks OK. A plain double-click (no console, no handles) keeps Qt's message box.
+    if (attached || !noOutput || !noError) qputenv("QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES", "1");
+    if (!attached) return;
     FILE *stream = nullptr;
     if (noOutput) freopen_s(&stream, "CONOUT$", "w", stdout);
     if (noError) freopen_s(&stream, "CONOUT$", "w", stderr);
