@@ -1,0 +1,26 @@
+name: Windows desktop
+on:
+  pull_request:
+    paths:
+      - 'Integrations/Linux/**'
+      - 'Integrations/Windows/**'
+      - '.github/workflows/windows-desktop.yml'
+      - '.github/workflows/release-windows-desktop.yml'
+      - 'Scripts/generate_release_checksum.sh'
+  push:
+    branches: [gujo]
+    paths:
+      - 'Integrations/Linux/**'
+      - 'Integrations/Windows/**'
+      - '.github/workflows/windows-desktop.yml'
+      - '.github/workflows/release-windows-desktop.yml'
+      - 'Scripts/generate_release_checksum.sh'
+permissions: {}
+jobs:
+  desktop:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-windows-desktop.yml
+    with:
+      ref: ${{ github.sha }}
+      version: '0.0.0-ci'

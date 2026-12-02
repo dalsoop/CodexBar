@@ -1,0 +1,138 @@
+name: Release Windows desktop
+
+# Builds the Qt desktop from Integrations/Linux with MSVC, deploys its Qt runtime,
+# smoke-tests the deployed folder, and uploads
+# CodexBarDesktop-v<version>-windows-x86_64.zip with its .sha256 as the artifact
+# payload-desktop-windows-x86_64. The app runs the Linux CodexBar CLI inside WSL.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      DESKTOP_VERSION: ${{ inputs.version }}
+      CODEXBAR_DESKTOP_VERSION: ${{ inputs.version }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Validate version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DESKTOP_VERSION" =~ ^[0-9][0-9A-Za-z._-]{0,79}$ ]] || { echo 'Invalid desktop version' >&2; exit 1; }
+
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force .local/windows-build | Out-Null
+          Push-Location .local/windows-build
+          qmake ../../Integrations/Linux/codexbar-linux.pro 'CONFIG-=debug_and_release' 'CONFIG+=release' 'DESTDIR=out'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          nmake
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+
+      - name: Deploy Qt and the MSVC runtime
+        id: deploy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "CodexBarDesktop-v$env:DESKTOP_VERSION-windows-x86_64"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item .local/windows-build/out/CodexBar.exe $stage
+          windeployqt --release --qmldir Integrations/Linux/qml --no-translations --no-compiler-runtime `
+            --no-system-d3d-compiler --no-opengl-sw (Join-Path $stage CodexBar.exe)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $crt = Get-ChildItem -Directory (Join-Path $env:VCToolsRedistDir 'x64') -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { throw 'MSVC runtime redistributable not found' }
+          Copy-Item (Join-Path $crt.FullName '*.dll') $stage
+          Copy-Item Integrations/Windows/README.md, LICENSE $stage
+          python Scripts/acknowledgements.py --text-output (Join-Path $stage THIRD_PARTY_NOTICES)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "stage=$stage" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke test the deployed app
+        shell: bash
+        working-directory: ${{ steps.deploy.outputs.stage }}
+        env:
+          QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES: '1'
+        run: |
+          set -euo pipefail
+          version="$(timeout 30 ./CodexBar.exe --version | tr -d '\r')"
+          test "$version" = "CodexBar $DESKTOP_VERSION" || { echo "Unexpected version output: $version" >&2; exit 1; }
+          # The runner has no WSL distribution, so CLI calls fail; the window model and local IPC must still work.
+          ./CodexBar.exe --background --no-tray --cli /nonexistent/codexbar &
+          app=$!
+          snapshot=
+          for _ in $(seq 1 30); do
+            if snapshot="$(timeout 10 ./CodexBar.exe --snapshot 2>/dev/null)" && [[ "$snapshot" == *schemaVersion* ]]; then break; fi
+            snapshot=
+            kill -0 "$app" 2>/dev/null || { echo 'The desktop app exited during startup' >&2; exit 1; }
+            sleep 1
+          done
+          test -n "$snapshot" || { echo 'No snapshot over local IPC' >&2; kill "$app" || true; exit 1; }
+          echo "$snapshot"
+          timeout 10 ./CodexBar.exe --quit
+          for _ in $(seq 1 15); do kill -0 "$app" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$app" 2>/dev/null; then echo 'The desktop app did not quit' >&2; kill "$app" || true; exit 1; fi
+
+      - name: Package
+        id: package
+        shell: pwsh
+        env:
+          STAGE: ${{ steps.deploy.outputs.stage }}
+          NAME: ${{ steps.deploy.outputs.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $env:GITHUB_WORKSPACE '.local/packages'
+          New-Item -ItemType Directory -Force $output | Out-Null
+          $archive = Join-Path $output "$env:NAME.zip"
+          Compress-Archive -Path $env:STAGE -DestinationPath $archive -CompressionLevel Optimal
+          "archive=.local/packages/$env:NAME.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Checksum
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: Scripts/generate_release_checksum.sh "$ARCHIVE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payload-desktop-windows-x86_64
+          if-no-files-found: error
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
