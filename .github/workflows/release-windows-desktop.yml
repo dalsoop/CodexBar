@@ -87,8 +87,6 @@ jobs:
       - name: Smoke test the deployed app
         shell: bash
         working-directory: ${{ steps.deploy.outputs.stage }}
-        env:
-          QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES: '1'
         run: |
           set -euo pipefail
           version="$(timeout 30 ./CodexBar.exe --version | tr -d '\r')"
