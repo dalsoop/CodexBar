@@ -4,6 +4,10 @@ This file is written in English only.
 
 This is a long-lived, self-managed fork of [steipete/CodexBar](https://github.com/steipete/CodexBar). It is built and shipped as `net.ranode.codexbar` with its own Sparkle feed, separately from the official app (`com.steipete.codexbar`). Upstream closed the pull request for the fork's feature (steipete/CodexBar#4630, 2026-10-19), so the fork keeps it on its own and does not wait for upstream acceptance.
 
+## Canonical repository
+
+This fork is developed in the maintainers' canonical repository. `dalsoop/CodexBar` on GitHub is a mirror of it: its branches and tags arrive from the canonical repository, and nobody merges or pushes on GitHub. Issues and pull requests are welcome on GitHub; the maintainers apply an accepted pull request in the canonical repository and it then appears on GitHub through the mirror. Where this file says a pull request is merged or a tag is pushed, that step now happens in the canonical repository.
+
 ## Upstream is read-only
 
 - Never write to steipete/CodexBar in any way: no pull requests (do not reopen or edit #4630), no issues, no comments, no reactions, no pushes, and no "Sync fork" or "Contribute" buttons that open pull requests.
